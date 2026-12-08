@@ -34,6 +34,12 @@ observation goes out, and when its chunk arrives the steps that elapsed meanwhil
 are dropped, overlapping actions are blended with `--aggregate_fn_name`, and the rest
 are appended. The arm never waits for the server.
 
+`--rtc` adds Real-Time Chunking to async mode (SmolVLA, pi0, pi0.5, GR00T): each request
+carries the plan the arm is still executing, and the model continues it instead of
+starting afresh, so chunks join without a jump. The overlap then needs no blending, so
+`--aggregate_fn_name` defaults to `latest_only` with it. vla.cpp's `docs/ASYNC.md`
+describes the server side.
+
 Drive a robot (the server is already running elsewhere):
 
 ```shell
@@ -53,6 +59,12 @@ The same, without pausing the arm while the server thinks:
 
 ```shell
 lerobot-vla-cpp --mode=async --chunk_size_threshold=0.5 --aggregate_fn_name=latest_only ...
+```
+
+And with Real-Time Chunking:
+
+```shell
+lerobot-vla-cpp --mode=async --rtc=true --chunk_size_threshold=0.5 ...
 ```
 
 Check a server with no robot attached, replaying recorded frames instead:
@@ -105,8 +117,8 @@ from lerobot.utils.import_utils import register_third_party_plugins
 from lerobot.utils.robot_utils import precise_sleep
 from lerobot.utils.utils import init_logging
 from lerobot.vla_cpp import ARCH_PRESETS, DEFAULT_ADDRESS, VlaCppClient
-from lerobot.vla_cpp.archs import MODALITY_KEYED_ARCHS
-from lerobot.vla_cpp.async_client import AGGREGATE_FUNCTIONS, AsyncVlaCppClient
+from lerobot.vla_cpp.archs import MODALITY_KEYED_ARCHS, RTC_ARCHS
+from lerobot.vla_cpp.async_client import AGGREGATE_FUNCTIONS, RTC_SCHEDULES, AsyncVlaCppClient, RtcSettings
 
 INFERENCE_MODES = ("sync", "async")
 
@@ -193,11 +205,35 @@ class VlaCppClientConfig:
             "fraction of actions_per_chunk. Must exceed latency * fps / actions_per_chunk."
         },
     )
-    aggregate_fn_name: str = field(
-        default="weighted_average",
+    aggregate_fn_name: str | None = field(
+        default=None,
         metadata={
             "help": f"Async: how actions two chunks both cover are blended. "
-            f"Options: {sorted(AGGREGATE_FUNCTIONS)}"
+            f"Options: {sorted(AGGREGATE_FUNCTIONS)}. Default: latest_only with --rtc, "
+            f"weighted_average without."
+        },
+    )
+
+    # Real-Time Chunking, async mode only.
+    rtc: bool = field(
+        default=False,
+        metadata={
+            "help": "Async: send the plan still being executed with each request, so the "
+            "model continues it (Real-Time Chunking). SmolVLA, pi0, pi0.5 and GR00T."
+        },
+    )
+    rtc_execution_horizon: int = field(
+        default=10, metadata={"help": "RTC: rows over which the previous plan's pull fades out"}
+    )
+    rtc_max_guidance_weight: float = field(default=10.0, metadata={"help": "RTC: cap on the guidance weight"})
+    rtc_schedule: str = field(
+        default="LINEAR", metadata={"help": f"RTC: how the pull fades. Options: {list(RTC_SCHEDULES)}"}
+    )
+    rtc_inference_delay: int | None = field(
+        default=None,
+        metadata={
+            "help": "RTC: rows held fully to the previous plan. Default: derived from the "
+            "slowest recent round trip (steps elapsed while a reply is in flight, plus one)."
         },
     )
 
@@ -239,11 +275,31 @@ class VlaCppClientConfig:
             raise ValueError(f"actions_per_chunk must be >= 1, got {self.actions_per_chunk}")
         if not 0.0 <= self.chunk_size_threshold <= 1.0:
             raise ValueError(f"chunk_size_threshold must be in [0, 1], got {self.chunk_size_threshold}")
+        if self.aggregate_fn_name is None:
+            self.aggregate_fn_name = "latest_only" if self.rtc else "weighted_average"
         if self.aggregate_fn_name not in AGGREGATE_FUNCTIONS:
             raise ValueError(
                 f"unknown aggregate_fn_name {self.aggregate_fn_name!r}; "
                 f"expected one of {sorted(AGGREGATE_FUNCTIONS)}"
             )
+        if self.rtc:
+            if self.mode != "async":
+                raise ValueError("rtc needs mode=async: a synchronous loop has no plan in flight to continue")
+            if self.arch not in RTC_ARCHS:
+                raise ValueError(f"arch={self.arch} has no RTC; it works with {sorted(RTC_ARCHS)}")
+            # Validates the RTC values once, here, rather than when the loop starts.
+            self.rtc_settings()
+
+    def rtc_settings(self) -> RtcSettings | None:
+        """The RTC values as the async client takes them, or None without --rtc."""
+        if not self.rtc:
+            return None
+        return RtcSettings(
+            execution_horizon=self.rtc_execution_horizon,
+            max_guidance_weight=self.rtc_max_guidance_weight,
+            schedule=self.rtc_schedule,
+            inference_delay=self.rtc_inference_delay,
+        )
 
 
 def _camera_keys(robot: Robot) -> list[str]:
@@ -409,12 +465,19 @@ def move_to(robot: Robot, target: dict[str, float], duration_s: float = 3.0, fps
 
 
 def build_async_client(cfg: VlaCppClientConfig, client: VlaCppClient) -> AsyncVlaCppClient:
+    if cfg.rtc and cfg.aggregate_fn_name != "latest_only":
+        logging.warning(
+            "--rtc with --aggregate_fn_name=%s: the new chunk already continues the old one, "
+            "and blending the overlap undoes part of that; latest_only is the usual choice",
+            cfg.aggregate_fn_name,
+        )
     return AsyncVlaCppClient(
         client,
         actions_per_chunk=cfg.actions_per_chunk,
         chunk_size_threshold=cfg.chunk_size_threshold,
         aggregate_fn=cfg.aggregate_fn_name,
         fps=cfg.fps,
+        rtc=cfg.rtc_settings(),
     )
 
 

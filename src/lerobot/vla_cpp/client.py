@@ -183,6 +183,13 @@ class VlaCppClient:
         self._episode = 0
         self._noise_len: int | None = None
         self.last_response: Any | None = None
+        #: The last reply's chunk exactly as the server sent it, ``(chunk_size,
+        #: server action_dim)``: before un-normalization and before the columns are
+        #: cut to ``action_dim``. Real-Time Chunking needs these rows back. pi0.5
+        #: delta columns are the exception: they hold absolutes (state added), so
+        #: rows stay valid across observations, and go back to deltas on the wire.
+        self.last_raw_chunk: np.ndarray | None = None
+        self._rtc: Any | None = None
 
         self._pi05_q01: np.ndarray | None = None
         self._pi05_q99: np.ndarray | None = None
@@ -304,17 +311,25 @@ class VlaCppClient:
                 )
         return self._queue.popleft()
 
-    def predict_chunk(self, observation: dict[str, Any]) -> np.ndarray:
-        """``(chunk_size, action_dim)`` for one observation, un-normalized if possible."""
-        if self.arch == "pi05":
-            return self._predict_pi05(observation)
-        if self.arch == "gr00t_n1_7":
-            return self._predict_gr00t_n17(observation)
-        if self.arch == "gr00t_n1_6":
-            return self._predict_gr00t_n16(observation)
-        if self.arch == "gr00t_n1_5":
-            return self._predict_gr00t_n15(observation)
-        return self._predict_generic(observation)
+    def predict_chunk(self, observation: dict[str, Any], rtc: Any | None = None) -> np.ndarray:
+        """``(chunk_size, action_dim)`` for one observation, un-normalized if possible.
+
+        `rtc` is an optional ``vla_pb2.RtcGuidance`` sent with this request, whose
+        ``prev_chunk`` rows are in the units of :attr:`last_raw_chunk`.
+        """
+        self._rtc = rtc
+        try:
+            if self.arch == "pi05":
+                return self._predict_pi05(observation)
+            if self.arch == "gr00t_n1_7":
+                return self._predict_gr00t_n17(observation)
+            if self.arch == "gr00t_n1_6":
+                return self._predict_gr00t_n16(observation)
+            if self.arch == "gr00t_n1_5":
+                return self._predict_gr00t_n15(observation)
+            return self._predict_generic(observation)
+        finally:
+            self._rtc = None
 
     # -- wire ---------------------------------------------------------------
 
@@ -322,6 +337,8 @@ class VlaCppClient:
         req = vla_pb2.PredictRequest()
         req.request_id = self._step
         self._step += 1
+        if self._rtc is not None:
+            req.rtc.CopyFrom(self._rtc)
         return req
 
     @staticmethod
@@ -362,9 +379,11 @@ class VlaCppClient:
 
     def _send(self, req: Any) -> np.ndarray:
         response = self._roundtrip(req)
-        return np.array(response.action_chunk, dtype=np.float32).reshape(
+        chunk = np.array(response.action_chunk, dtype=np.float32).reshape(
             response.chunk_size, response.action_dim
         )
+        self.last_raw_chunk = chunk.copy()
+        return chunk
 
     # -- observation readers ------------------------------------------------
 
@@ -467,13 +486,30 @@ class VlaCppClient:
         req.lang_tokens.extend(int(t) for t in self._tokenize(prompt))
         req.state.extend([0.0] * self.max_state_dim)
         self._maybe_pin_noise(req)
+        if self._rtc is not None and self.last_raw_chunk is not None:
+            # last_raw_chunk carries delta columns as absolutes (below), so the
+            # plan goes back to deltas from *this* observation's state.
+            width = self.last_raw_chunk.shape[1]
+            cols = self._pi05_delta_cols(width, state)
+            if cols.size:
+                prev = np.asarray(req.rtc.prev_chunk, dtype=np.float32).reshape(-1, width)
+                prev[:, cols] -= state[cols]
+                del req.rtc.prev_chunk[:]
+                req.rtc.prev_chunk.extend(prev.reshape(-1).tolist())
         chunk = self._send(req)
-        if self._pi05_delta_mask is not None:
+        cols = self._pi05_delta_cols(chunk.shape[1], state)
+        if cols.size:
             chunk = chunk.copy()
-            n_cols = min(chunk.shape[1], self._pi05_delta_mask.size, state.size)
-            cols = np.flatnonzero(self._pi05_delta_mask[:n_cols])
             chunk[:, cols] += state[cols]
+            self.last_raw_chunk = chunk.copy()
         return chunk
+
+    def _pi05_delta_cols(self, width: int, state: np.ndarray) -> np.ndarray:
+        """Action columns OpenPI trained as deltas from the state, within ``width``."""
+        if self._pi05_delta_mask is None:
+            return np.zeros(0, dtype=np.int64)
+        n_cols = min(width, self._pi05_delta_mask.size, state.size)
+        return np.flatnonzero(self._pi05_delta_mask[:n_cols])
 
     # -- GR00T --------------------------------------------------------------
 

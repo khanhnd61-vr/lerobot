@@ -193,12 +193,29 @@ lerobot-vla-cpp --mode=async --server_address=tcp://127.0.0.1:5555 --arch=smolvl
 ```
 
 Only one request is in flight at a time (the client socket is REQ), so the observation the
-model sees is the one captured the tick the previous reply came back. On the server side
-`vla-server --queue latest` keeps one pending request per client and answers a stale one
-with `error="superseded"`, which matters when several robots share a server; a lone client
-never triggers it. Each query logs the round trip, how many steps elapsed during it and
-what the merge dropped, blended and appended; a run that prints `action queue empty` needs
-a higher `--chunk_size_threshold` or a faster host.
+model sees is the one captured the tick the previous reply came back. Each query logs the
+round trip, how many steps elapsed during it and what the merge dropped, blended and
+appended; a run that prints `action queue empty` needs a higher `--chunk_size_threshold` or a
+faster host. The server's side (request queue, `superseded` replies) is in vla.cpp's
+[docs/ASYNC.md](https://github.com/VinRobotics/vla.cpp/blob/main/docs/ASYNC.md).
+
+**Real-Time Chunking.** A chunk predicted from an observation a few steps old need not line up
+with the actions executed meanwhile, so the arm can jump where one chunk hands over to the
+next. `--rtc=true` (async mode; SmolVLA, π0, π0.5, GR00T) sends the plan the arm is still
+executing with each request, and the model continues it. `--aggregate_fn_name` then defaults
+to `latest_only`, since the overlap needs no blending.
+
+```bash
+lerobot-vla-cpp --mode=async --rtc=true --server_address=tcp://127.0.0.1:5555 --arch=smolvla "${ROBOT[@]}" \
+  --task="Put the tape into the box" --actions_per_chunk=50 --chunk_size_threshold=0.5 --fps=30 --duration=60
+```
+
+The rows held fully to the old plan (`--rtc_inference_delay`) default to the steps the slowest
+of the last 8 round trips lasted, plus one; `--rtc_execution_horizon`,
+`--rtc_max_guidance_weight` and `--rtc_schedule` default to LeRobot's values. Replaying
+`so101-multi-task-clean` at 30 fps against SmolVLA on an RTX 3060 (~107 ms round trip), the
+largest joint step at a hand-over averaged 1.7 with RTC against 3.8 with `weighted_average`
+and 7.2 with `latest_only` and no RTC; steps inside a chunk average 1.4.
 
 ### Through a `vla.simd` server
 

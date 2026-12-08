@@ -27,19 +27,30 @@ server serves one model. Freshness comes from *when* the request is made: the co
 loop offers an observation every tick and the worker takes one only when it is idle
 and the queue has drained to ``chunk_size_threshold``, so the observation the model
 sees is at most one tick old when it leaves.
+
+With :class:`RtcSettings`, each request also carries **Real-Time Chunking** guidance
+(see vla.cpp's ``docs/ASYNC.md``): the plan the robot is still executing goes along as
+``prev_chunk``, aligned so that its row ``i`` is the action for the same timestep as
+row ``i`` of the chunk being predicted, and the model continues it instead of starting
+afresh. The rows sent are the server's own (:attr:`VlaCppClient.last_raw_chunk`),
+because ``prev_chunk`` must be in the units the server replied in, which for the GR00T
+archs is before the client un-normalizes them.
 """
 
 from __future__ import annotations
 
 import logging
+import math
 import threading
 import time
 from collections import deque
 from collections.abc import Callable
+from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
 
+from . import vla_pb2
 from .client import VlaCppClient
 
 logger = logging.getLogger(__name__)
@@ -60,6 +71,42 @@ AGGREGATE_FUNCTIONS: dict[str, AggregateFn] = {
 MAX_CONSECUTIVE_FAILURES = 10
 
 
+#: Round trips the automatic ``inference_delay`` looks back over.
+RTC_LATENCY_WINDOW = 8
+
+RTC_SCHEDULES = ("LINEAR", "EXP", "ONES", "ZEROS")
+
+
+@dataclass
+class RtcSettings:
+    """Real-Time Chunking guidance for every request after the first of an episode.
+
+    Args:
+        execution_horizon: Rows over which the previous plan's pull fades out.
+        max_guidance_weight: Cap on the guidance weight.
+        schedule: One of :data:`RTC_SCHEDULES`.
+        inference_delay: Rows of the new chunk held fully to the previous plan. ``None``
+            derives it from the slowest of the last :data:`RTC_LATENCY_WINDOW` round
+            trips: the steps executed while a reply is in flight, plus the stamp row.
+    """
+
+    execution_horizon: int = 10
+    max_guidance_weight: float = 10.0
+    schedule: str = "LINEAR"
+    inference_delay: int | None = None
+
+    def __post_init__(self):
+        """Refuse values the server would reject or misread."""
+        if self.schedule not in RTC_SCHEDULES:
+            raise ValueError(f"rtc schedule must be one of {RTC_SCHEDULES}, got {self.schedule!r}")
+        if self.execution_horizon < 1:
+            raise ValueError(f"rtc execution_horizon must be >= 1, got {self.execution_horizon}")
+        if not self.max_guidance_weight > 0:
+            raise ValueError(f"rtc max_guidance_weight must be positive, got {self.max_guidance_weight}")
+        if self.inference_delay is not None and self.inference_delay < 0:
+            raise ValueError(f"rtc inference_delay must be >= 0, got {self.inference_delay}")
+
+
 def get_aggregate_function(name: str) -> AggregateFn:
     """Look an aggregate function up by name."""
     if name not in AGGREGATE_FUNCTIONS:
@@ -73,15 +120,18 @@ class TimedActionQueue:
     """Actions keyed by the timestep they are meant for, oldest first.
 
     Thread-safe. ``latest_action`` is the timestep of the last action popped, -1
-    before any was; it is what the next observation is stamped with.
+    before any was; it is what the next observation is stamped with. Each action can
+    carry the server's raw row it came from, which :meth:`plan_from` hands back for
+    Real-Time Chunking.
     """
 
     def __init__(self, aggregate_fn: AggregateFn):
         """Create an empty queue that blends overlapping actions with `aggregate_fn`."""
         self._aggregate_fn = aggregate_fn
         self._lock = threading.Lock()
-        self._queue: deque[tuple[int, np.ndarray]] = deque()
+        self._queue: deque[tuple[int, np.ndarray, np.ndarray | None]] = deque()
         self.latest_action = -1
+        self._latest_raw: np.ndarray | None = None
 
     def __len__(self) -> int:
         """How many actions are queued."""
@@ -93,46 +143,87 @@ class TimedActionQueue:
         with self._lock:
             self._queue.clear()
             self.latest_action = -1
+            self._latest_raw = None
 
     def pop(self) -> np.ndarray | None:
         """The next action, or ``None`` when starved."""
         with self._lock:
             if not self._queue:
                 return None
-            timestep, action = self._queue.popleft()
+            timestep, action, raw = self._queue.popleft()
             self.latest_action = timestep
+            self._latest_raw = raw
             return action
 
     def peek_timesteps(self) -> list[int]:
         """The queued timesteps, oldest first, without popping anything."""
         with self._lock:
-            return [t for t, _ in self._queue]
+            return [t for t, _, _ in self._queue]
 
-    def merge(self, first_timestep: int, chunk: np.ndarray) -> tuple[int, int, int]:
+    def plan_from(self, timestep: int, max_rows: int) -> np.ndarray | None:
+        """The raw rows of the current plan for ``timestep``, ``timestep + 1``, ...
+
+        Starts at the last action popped when that is ``timestep`` (it is, for the
+        stamp of an observation offered now) and continues through the queue, stopping
+        at the first gap, at a row without a raw counterpart, or after `max_rows`.
+        ``None`` when there is no such row.
+        """
+        with self._lock:
+            rows: list[np.ndarray] = []
+            expected = timestep
+            if self.latest_action == timestep and self._latest_raw is not None:
+                rows.append(self._latest_raw)
+                expected += 1
+            for t, _, raw in self._queue:
+                if len(rows) >= max_rows or t != expected or raw is None:
+                    break
+                rows.append(raw)
+                expected += 1
+            return np.stack(rows[:max_rows]) if rows else None
+
+    def merge(
+        self, first_timestep: int, chunk: np.ndarray, raw: np.ndarray | None = None
+    ) -> tuple[int, int, int]:
         """Fold a chunk whose row ``i`` is the action for ``first_timestep + i``.
 
+        `raw`, when given, holds the server's rows the chunk was made from (same row
+        count, any width); they are kept beside the actions for :meth:`plan_from`.
         Returns ``(dropped, blended, appended)``: rows already executed, rows that
         overlapped the queue and were aggregated, and rows added at the tail.
         """
+        if raw is not None and len(raw) != len(chunk):
+            raise ValueError(f"raw has {len(raw)} rows for a {len(chunk)}-row chunk")
         with self._lock:
-            incoming = {first_timestep + i: np.asarray(row, dtype=np.float32) for i, row in enumerate(chunk)}
+            incoming = {
+                first_timestep + i: (
+                    np.asarray(row, dtype=np.float32),
+                    None if raw is None else np.asarray(raw[i], dtype=np.float32),
+                )
+                for i, row in enumerate(chunk)
+            }
             dropped = sum(1 for t in incoming if t <= self.latest_action)
-            fresh = {t: a for t, a in incoming.items() if t > self.latest_action}
+            fresh = {t: v for t, v in incoming.items() if t > self.latest_action}
 
-            merged: dict[int, np.ndarray] = {}
+            merged: dict[int, tuple[np.ndarray, np.ndarray | None]] = {}
             blended = 0
-            for t, old in self._queue:
+            for t, old, old_raw in self._queue:
                 if t <= self.latest_action:
                     continue
                 if t in fresh:
-                    merged[t] = np.asarray(self._aggregate_fn(old, fresh.pop(t)), dtype=np.float32)
+                    new, new_raw = fresh.pop(t)
+                    action = np.asarray(self._aggregate_fn(old, new), dtype=np.float32)
+                    # The raw row follows the action: blended the same way when both
+                    # sides have one, so plan_from returns what is actually queued.
+                    if old_raw is not None and new_raw is not None:
+                        new_raw = np.asarray(self._aggregate_fn(old_raw, new_raw), dtype=np.float32)
+                    merged[t] = (action, new_raw)
                     blended += 1
                 else:
-                    merged[t] = old
+                    merged[t] = (old, old_raw)
             appended = len(fresh)
             merged.update(fresh)
 
-            self._queue = deque(sorted(merged.items()))
+            self._queue = deque((t, a, w) for t, (a, w) in sorted(merged.items()))
             return dropped, blended, appended
 
 
@@ -158,6 +249,7 @@ class AsyncVlaCppClient:
         chunk_size_threshold: float = 0.5,
         aggregate_fn: AggregateFn | str = "weighted_average",
         fps: float = 30.0,
+        rtc: RtcSettings | None = None,
     ):
         """Wrap `client`; nothing runs until :meth:`start`.
 
@@ -168,7 +260,11 @@ class AsyncVlaCppClient:
                 queue is refilled. Must exceed `latency * fps / actions_per_chunk`.
             aggregate_fn: A key of :data:`AGGREGATE_FUNCTIONS` or a callable blending
                 the queued and the incoming action for one timestep.
-            fps: Control rate, used only to pace retries after a failed round trip.
+            fps: Control rate: paces retries after a failed round trip and turns the
+                measured latency into an RTC ``inference_delay``.
+            rtc: Send Real-Time Chunking guidance with every request that has a plan
+                to continue. Use it with ``aggregate_fn="latest_only"``: the new chunk
+                already continues the old one, and blending would undo part of that.
         """
         if actions_per_chunk < 1:
             raise ValueError(f"actions_per_chunk must be >= 1, got {actions_per_chunk}")
@@ -184,10 +280,12 @@ class AsyncVlaCppClient:
             get_aggregate_function(aggregate_fn) if isinstance(aggregate_fn, str) else aggregate_fn
         )
         self.dt = 1.0 / fps
+        self.fps = fps
+        self.rtc = rtc
         self.queue = TimedActionQueue(self.aggregate_fn)
 
         self._cv = threading.Condition()
-        self._pending: tuple[int, dict[str, Any]] | None = None
+        self._pending: tuple[int, dict[str, Any], np.ndarray | None] | None = None
         self._in_flight = False
         self._stop = False
         self._thread: threading.Thread | None = None
@@ -199,6 +297,9 @@ class AsyncVlaCppClient:
         self.last_latency_ms = 0.0
         self.last_delay_steps = 0
         self.last_report = ""
+        self._latencies_s: deque[float] = deque(maxlen=RTC_LATENCY_WINDOW)
+        #: The guidance the last request carried, ``None`` if it carried none.
+        self.last_rtc: Any | None = None
 
     # -- lifecycle ----------------------------------------------------------
 
@@ -227,6 +328,7 @@ class AsyncVlaCppClient:
             self._pending = None
             self._effective_chunk_size = self.actions_per_chunk
         self.queue.clear()
+        self.last_rtc = None
 
     def __enter__(self) -> AsyncVlaCppClient:
         """Start the worker for the duration of a `with` block."""
@@ -267,7 +369,11 @@ class AsyncVlaCppClient:
         with self._cv:
             if self._in_flight or self._pending is not None or self._stop or self.failed:
                 return False
-            self._pending = (max(self.queue.latest_action, 0), observation)
+            timestep = max(self.queue.latest_action, 0)
+            # Captured here, at the stamp, so the plan lines up with the chunk the
+            # observation will produce even if more actions are popped before it leaves.
+            plan = self.queue.plan_from(timestep, self._max_plan_rows()) if self.rtc else None
+            self._pending = (timestep, observation, plan)
             self._in_flight = True
             self._cv.notify()
         return True
@@ -286,10 +392,10 @@ class AsyncVlaCppClient:
                 if self._stop:
                     self._in_flight = False
                     return
-                timestep, observation = self._pending
+                timestep, observation, plan = self._pending
                 self._pending = None
             try:
-                self._query(timestep, observation)
+                self._query(timestep, observation, plan)
                 self._consecutive_failures = 0
             except Exception as e:  # noqa: BLE001 - the thread must report, not die
                 self._consecutive_failures += 1
@@ -310,15 +416,51 @@ class AsyncVlaCppClient:
                 with self._cv:
                     self._in_flight = False
 
-    def _query(self, timestep: int, observation: dict[str, Any]) -> None:
+    def _max_plan_rows(self) -> int:
+        """``prev_chunk`` may not exceed the server's chunk size, known after one reply."""
+        raw = self.client.last_raw_chunk
+        return raw.shape[0] if raw is not None else self.actions_per_chunk
+
+    def rtc_inference_delay(self) -> int:
+        """Rows of the next chunk to hold to the plan.
+
+        The stamp row plus the steps the slowest recent round trip lasted, or the
+        configured value.
+        """
+        if self.rtc is None:
+            return 0
+        if self.rtc.inference_delay is not None:
+            return self.rtc.inference_delay
+        if not self._latencies_s:
+            return 1
+        return 1 + math.ceil(max(self._latencies_s) * self.fps)
+
+    def _rtc_request(self, plan: np.ndarray | None) -> Any | None:
+        if self.rtc is None or plan is None:
+            return None
+        msg = vla_pb2.RtcGuidance()
+        msg.prev_chunk.extend(plan.reshape(-1).tolist())
+        msg.inference_delay = min(self.rtc_inference_delay(), len(plan))
+        msg.execution_horizon = min(self.rtc.execution_horizon, self._max_plan_rows())
+        msg.max_guidance_weight = self.rtc.max_guidance_weight
+        msg.schedule = vla_pb2.RtcGuidance.Schedule.Value(self.rtc.schedule)
+        return msg
+
+    def _query(self, timestep: int, observation: dict[str, Any], plan: np.ndarray | None = None) -> None:
+        rtc = self._rtc_request(plan)
         started = time.perf_counter()
-        chunk = self.client.predict_chunk(observation)[: self.actions_per_chunk, : self.client.action_dim]
+        chunk = self.client.predict_chunk(observation, rtc=rtc)
+        chunk = chunk[: self.actions_per_chunk, : self.client.action_dim]
         if len(chunk) > 0:
             self._effective_chunk_size = len(chunk)
         latency = time.perf_counter() - started
-        dropped, blended, appended = self.queue.merge(timestep, chunk)
+        raw = self.client.last_raw_chunk
+        raw = raw[: len(chunk)] if raw is not None and len(raw) >= len(chunk) else None
+        dropped, blended, appended = self.queue.merge(timestep, chunk, raw)
 
         self.queries += 1
+        self.last_rtc = rtc
+        self._latencies_s.append(latency)
         self.last_latency_ms = latency * 1000.0
         self.last_delay_steps = max(0, self.queue.latest_action - timestep)
         response = self.client.last_response
@@ -328,4 +470,6 @@ class AsyncVlaCppClient:
             f"({server_ms:.1f} ms server) | {self.last_delay_steps} steps elapsed | "
             f"{dropped} dropped, {blended} blended, {appended} appended | queue {len(self.queue)}"
         )
+        if rtc is not None:
+            self.last_report += f" | rtc {len(plan)} rows, delay {rtc.inference_delay}"
         logger.info(self.last_report)
