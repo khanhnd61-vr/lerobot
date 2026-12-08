@@ -410,6 +410,52 @@ def test_pi05_sends_a_zero_state_and_digitizes_it_into_the_prompt(server, stub_t
     assert prompt.count(" 128") == 6
 
 
+def test_pi05_rtc_rebases_delta_columns_on_the_new_state(server, stub_tokenizer, tmp_path):
+    """A delta column is relative to the state it was predicted from.
+
+    RTC sends earlier rows back with a later observation, so those columns travel as
+    absolutes in ``last_raw_chunk`` and become deltas from the *new* state on the wire.
+    """
+    import json
+
+    mask = [True, True, False, False, False, False, False]
+    stats = tmp_path / "stats.json"
+    stats.write_text(
+        json.dumps({"observation.state": {"q01": [0.0] * 6, "q99": [10.0] * 6}, "delta_action_mask": mask})
+    )
+    client = VlaCppClient(
+        server.address,
+        arch="pi05",
+        image_keys=("observation.images.cam0",),
+        action_dim=ACTION_DIM,
+        recv_timeout_ms=4000,
+        stats_json=stats,
+    )
+
+    def obs(s: float) -> dict:
+        return {
+            "observation.images.cam0": np.zeros((3, 64, 64), dtype=np.float32),
+            OBS_STATE: np.full(6, s, dtype=np.float32),
+            "task": "t",
+        }
+
+    with client:
+        first = client.predict_chunk(obs(1.0))
+        np.testing.assert_allclose(first[:, :2], server.chunk[:, :2] + 1.0)
+        np.testing.assert_allclose(first[:, 2:], server.chunk[:, 2:])
+        np.testing.assert_allclose(client.last_raw_chunk, first)
+
+        rtc = vla_pb2.RtcGuidance(inference_delay=1, execution_horizon=2, max_guidance_weight=5.0)
+        rtc.prev_chunk.extend(client.last_raw_chunk[:2].reshape(-1).tolist())
+        client.predict_chunk(obs(3.0), rtc=rtc)
+
+    sent = np.array(server.last.rtc.prev_chunk, dtype=np.float32).reshape(2, ACTION_DIM)
+    np.testing.assert_allclose(sent[:, :2], server.chunk[:2, :2] + 1.0 - 3.0)
+    np.testing.assert_allclose(sent[:, 2:], server.chunk[:2, 2:])
+    # The caller's message is left alone: the request carries a rebased copy.
+    np.testing.assert_allclose(np.array(rtc.prev_chunk).reshape(2, ACTION_DIM), first[:2])
+
+
 def test_pi05_without_statistics_is_refused(server, stub_tokenizer):
     with pytest.raises(ValueError, match="quantiles"):
         VlaCppClient(server.address, arch="pi05", recv_timeout_ms=4000)

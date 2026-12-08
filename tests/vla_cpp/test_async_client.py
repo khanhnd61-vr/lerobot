@@ -33,6 +33,7 @@ from lerobot.vla_cpp.async_client import (  # noqa: E402
     AGGREGATE_FUNCTIONS,
     MAX_CONSECUTIVE_FAILURES,
     AsyncVlaCppClient,
+    RtcSettings,
     TimedActionQueue,
     get_aggregate_function,
 )
@@ -265,3 +266,168 @@ def test_bad_parameters_are_refused():
             AsyncVlaCppClient(client, actions_per_chunk=4, aggregate_fn="nope")
     finally:
         server.close()
+
+
+# ---------------------------------------------------------------------------
+# Real-Time Chunking
+# ---------------------------------------------------------------------------
+
+#: Servers pad actions to the model's max_action_dim; the client keeps ACTION_DIM.
+SERVER_DIM = ACTION_DIM + 2
+
+
+def test_plan_from_starts_at_the_stamp_and_follows_the_queue():
+    q = TimedActionQueue(AGGREGATE_FUNCTIONS["latest_only"])
+    q.merge(0, _chunk(0), raw=_chunk(0, dim=SERVER_DIM) * 10)
+    q.pop()  # t=0
+    q.pop()  # t=1, the stamp of an observation offered now
+    plan = q.plan_from(1, max_rows=10)
+    np.testing.assert_array_equal(plan, _chunk(1, n=3, dim=SERVER_DIM) * 10)  # t=1, 2, 3
+    assert q.plan_from(1, max_rows=2).shape == (2, SERVER_DIM)
+
+
+def test_plan_from_is_none_without_raw_rows_or_a_matching_stamp():
+    q = TimedActionQueue(AGGREGATE_FUNCTIONS["latest_only"])
+    assert q.plan_from(0, max_rows=4) is None
+    q.merge(0, _chunk(0))  # no raw rows
+    q.pop()
+    assert q.plan_from(0, max_rows=4) is None
+    q.clear()
+    q.merge(0, _chunk(0), raw=_chunk(0))
+    # Nothing popped yet: the stamp is 0 and the queue starts at 0.
+    np.testing.assert_array_equal(q.plan_from(0, max_rows=4), _chunk(0))
+    # A stamp the queue does not continue from has no plan.
+    assert q.plan_from(7, max_rows=4) is None
+
+
+def test_raw_rows_are_blended_like_the_actions():
+    q = TimedActionQueue(AGGREGATE_FUNCTIONS["average"])
+    q.merge(0, _chunk(0), raw=_chunk(0) * 10)
+    q.pop()  # t=0
+    q.merge(1, _chunk(101), raw=_chunk(101) * 10)  # t=1..4
+    plan = q.plan_from(0, max_rows=10)
+    # t=0 as popped, then t=1..3 averaged, then t=4 new.
+    np.testing.assert_allclose(plan[:, 0], [0, 51 * 10, 52 * 10, 53 * 10, 104 * 10])
+
+
+def test_merge_refuses_raw_rows_that_do_not_match_the_chunk():
+    q = TimedActionQueue(AGGREGATE_FUNCTIONS["latest_only"])
+    with pytest.raises(ValueError, match="rows"):
+        q.merge(0, _chunk(0), raw=_chunk(0, n=CHUNK_SIZE - 1))
+
+
+class _ScalingClient(VlaCppClient):
+    """Post-processes like the GR00T path does: the actions are not the server's rows."""
+
+    def predict_chunk(self, observation, rtc=None):
+        return super().predict_chunk(observation, rtc=rtc) * 100.0
+
+
+def _scaling_client(server: FakeServer) -> VlaCppClient:
+    return _ScalingClient(
+        server.address,
+        arch="passthrough",
+        image_keys=("observation.images.cam0", "observation.images.cam1"),
+        action_dim=ACTION_DIM,
+        recv_timeout_ms=4000,
+    )
+
+
+def _prev_chunk(request) -> np.ndarray:
+    return np.array(request.rtc.prev_chunk, dtype=np.float32).reshape(-1, SERVER_DIM)
+
+
+def test_requests_carry_the_plan_aligned_to_the_stamp_in_server_units():
+    server = FakeServer(chunk=_chunk(0, dim=SERVER_DIM))
+    try:
+        with AsyncVlaCppClient(
+            _scaling_client(server),
+            actions_per_chunk=CHUNK_SIZE,
+            chunk_size_threshold=0.5,
+            aggregate_fn="latest_only",
+            rtc=RtcSettings(inference_delay=2, execution_horizon=10, schedule="EXP"),
+        ) as engine:
+            engine.offer(_observation())
+            assert _wait(lambda: engine.qsize == CHUNK_SIZE)
+            assert not server.requests[0].HasField("rtc"), "the first request has no plan to continue"
+            np.testing.assert_allclose(engine.pop_action(), 0.0)  # t=0
+            np.testing.assert_allclose(engine.pop_action(), 100.0)  # t=1, scaled by the client
+            assert engine.offer(_observation())  # stamped t=1
+            assert _wait(lambda: engine.queries == 2)
+
+            rtc = server.last.rtc
+            # Row i of prev_chunk is the plan for t=1+i, the timestep row i of the new
+            # chunk is for, as the server sent it: full width, before post-processing.
+            np.testing.assert_array_equal(_prev_chunk(server.last), _chunk(1, n=3, dim=SERVER_DIM))
+            assert rtc.inference_delay == 2
+            assert rtc.execution_horizon == CHUNK_SIZE, "clamped to the server's chunk size"
+            assert rtc.max_guidance_weight == pytest.approx(10.0)
+            assert rtc.schedule == rtc.EXP
+            assert engine.last_rtc is not None and "rtc 3 rows, delay 2" in engine.last_report
+    finally:
+        server.close()
+
+
+def test_the_automatic_delay_covers_the_slowest_round_trip():
+    server = FakeServer(chunk=_chunk(0, dim=SERVER_DIM), delay_s=0.2)
+    try:
+        with AsyncVlaCppClient(
+            _client(server), actions_per_chunk=CHUNK_SIZE, chunk_size_threshold=1.0, fps=30, rtc=RtcSettings()
+        ) as engine:
+            assert engine.rtc_inference_delay() == 1, "the stamp row only, before any round trip"
+            engine.offer(_observation())
+            assert _wait(lambda: engine.queries == 1)
+            # 0.2 s at 30 fps is at least 6 steps in flight, plus the stamp row.
+            assert engine.rtc_inference_delay() >= 7
+            engine.pop_action()
+            assert engine.offer(_observation())
+            assert _wait(lambda: engine.queries == 2)
+            # Never more rows than the plan sent.
+            assert server.last.rtc.inference_delay == len(_prev_chunk(server.last))
+    finally:
+        server.close()
+
+
+def test_reset_starts_the_next_episode_without_a_plan():
+    server = FakeServer(chunk=_chunk(0, dim=SERVER_DIM))
+    try:
+        with AsyncVlaCppClient(
+            _client(server), actions_per_chunk=CHUNK_SIZE, chunk_size_threshold=1.0, rtc=RtcSettings()
+        ) as engine:
+            engine.offer(_observation())
+            assert _wait(lambda: engine.qsize == CHUNK_SIZE)
+            engine.pop_action()
+            engine.reset()
+            assert engine.offer(_observation())
+            assert _wait(lambda: engine.queries == 2)
+            assert not server.last.HasField("rtc")
+            assert engine.last_rtc is None
+    finally:
+        server.close()
+
+
+def test_without_rtc_settings_no_request_carries_guidance():
+    server = FakeServer(chunk=_chunk(0, dim=SERVER_DIM))
+    try:
+        with AsyncVlaCppClient(
+            _client(server), actions_per_chunk=CHUNK_SIZE, chunk_size_threshold=1.0
+        ) as engine:
+            engine.offer(_observation())
+            assert _wait(lambda: engine.qsize == CHUNK_SIZE)
+            engine.pop_action()
+            assert engine.offer(_observation())
+            assert _wait(lambda: engine.queries == 2)
+    finally:
+        server.close()
+    assert not any(req.HasField("rtc") for req in server.requests)
+
+
+def test_bad_rtc_settings_are_refused():
+    with pytest.raises(ValueError, match="schedule"):
+        RtcSettings(schedule="COSINE")
+    with pytest.raises(ValueError, match="execution_horizon"):
+        RtcSettings(execution_horizon=0)
+    with pytest.raises(ValueError, match="max_guidance_weight"):
+        RtcSettings(max_guidance_weight=0.0)
+    with pytest.raises(ValueError, match="inference_delay"):
+        RtcSettings(inference_delay=-1)

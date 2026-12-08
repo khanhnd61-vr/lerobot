@@ -134,6 +134,41 @@ def test_build_async_client_reads_the_config():
     assert engine.dt == pytest.approx(0.05)
 
 
+def test_rtc_defaults_the_aggregate_to_latest_only():
+    cli = _cli()
+    assert cli.VlaCppClientConfig(mode="async").aggregate_fn_name == "weighted_average"
+    assert cli.VlaCppClientConfig(mode="async", rtc=True).aggregate_fn_name == "latest_only"
+    explicit = cli.VlaCppClientConfig(mode="async", rtc=True, aggregate_fn_name="average")
+    assert explicit.aggregate_fn_name == "average"
+
+
+def test_rtc_needs_async_mode_and_an_arch_that_takes_it():
+    cli = _cli()
+    with pytest.raises(ValueError, match="mode=async"):
+        cli.VlaCppClientConfig(rtc=True)
+    with pytest.raises(ValueError, match="no RTC"):
+        cli.VlaCppClientConfig(mode="async", rtc=True, arch="act")
+    with pytest.raises(ValueError, match="schedule"):
+        cli.VlaCppClientConfig(mode="async", rtc=True, rtc_schedule="COSINE")
+
+
+def test_build_async_client_passes_the_rtc_settings():
+    cli = _cli()
+
+    class StubClient:
+        action_dim = 6
+
+    plain = cli.build_async_client(cli.VlaCppClientConfig(mode="async"), StubClient())
+    assert plain.rtc is None
+    cfg = cli.VlaCppClientConfig(
+        mode="async", rtc=True, rtc_execution_horizon=12, rtc_inference_delay=3, rtc_schedule="ONES"
+    )
+    engine = cli.build_async_client(cfg, StubClient())
+    assert engine.rtc.execution_horizon == 12
+    assert engine.rtc.inference_delay == 3
+    assert engine.rtc.schedule == "ONES"
+
+
 # ---------------------------------------------------------------------------
 # The GR00T state split - an assumption, so it is pinned
 # ---------------------------------------------------------------------------

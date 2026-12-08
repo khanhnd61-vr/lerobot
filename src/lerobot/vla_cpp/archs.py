@@ -84,6 +84,10 @@ ARCH_PRESETS: dict[str, dict[str, Any]] = {
 #: Archs whose flow-matching noise the client can pin for reproducibility.
 FIXED_NOISE_ARCHS = frozenset({"smolvla", "pi0", "pi05", "gr00t_n1_5", "gr00t_n1_6", "gr00t_n1_7"})
 
+#: Archs whose server accepts Real-Time Chunking guidance (``PredictRequest.rtc``).
+#: ``passthrough`` is allowed too: the server, not the client, knows the model.
+RTC_ARCHS = frozenset({"smolvla", "pi0", "pi05", "gr00t_n1_5", "gr00t_n1_6", "gr00t_n1_7", "passthrough"})
+
 #: Archs that need a statistics JSON before they can run at all.
 STATS_REQUIRED_ARCHS = frozenset({"pi05"})
 
